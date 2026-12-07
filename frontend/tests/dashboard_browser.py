@@ -35,11 +35,18 @@ class DashboardBrowserTests(unittest.TestCase):
         self.context.close()
         self.assertEqual(self.errors, [])
 
-    def login(self, email="sunset@propertyflow.com", password="client_a_2024"):
-        self.page.locator("#email").fill(email)
-        self.page.locator("#password").fill(password)
-        self.page.get_by_role("button", name="Sign in", exact=True).click()
-        expect(self.page).to_have_url(re.compile(r"/dashboard$"))
+    def login(self, email="sunset@propertyflow.com", password="client_a_2024", page=None):
+        page = page or self.page
+        page.locator("#email").fill(email)
+        page.locator("#password").fill(password)
+        page.get_by_role("button", name="Sign in", exact=True).click()
+        expect(page).to_have_url(re.compile(r"/dashboard$"))
+
+    def other_tab(self):
+        page = self.context.new_page()
+        page.on("pageerror", lambda error: self.errors.append(str(error)))
+        page.goto(os.getenv("TEST_FRONTEND_URL", "http://localhost:3000") + "/dashboard")
+        return page
 
     def test_sunset_month_property_and_refresh(self):
         self.login()
@@ -99,6 +106,7 @@ class DashboardBrowserTests(unittest.TestCase):
         self.assertTrue(held, "Property request was not intercepted")
         self.page.locator("#revenue-property").select_option("prop-003")
         expect(self.page.get_by_text("USD 6,100.50", exact=True)).to_be_visible()
+
         for route, response in held:
             with self.page.expect_response(lambda result: "property_id=prop-002" in result.url) as received:
                 route.fulfill(response=response)
@@ -106,6 +114,67 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         expect(self.page.get_by_text("USD 4,975.50", exact=True)).to_have_count(0)
         expect(self.page.get_by_text("USD 6,100.50", exact=True)).to_be_visible()
+
+    def test_other_tab_logout_login_discards_old_identity_and_pending_revenue(self):
+        self.login()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        other = self.other_tab()
+        expect(other.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        held = []
+        def intercept(route):
+            held.append((route, route.fetch()))
+        self.page.route("**/dashboard/summary?property_id=prop-002&*", intercept)
+        self.page.locator("#revenue-property").select_option("prop-002")
+        for _ in range(50):
+            if held:
+                break
+            self.page.wait_for_timeout(100)
+        self.assertTrue(held, "Revenue request was not intercepted")
+        other.get_by_role("button", name="User menu").click()
+        other.get_by_role("button", name="Sign out", exact=True).click()
+        expect(other.locator("#email")).to_be_visible()
+        expect(self.page.locator("#email")).to_be_visible()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_have_count(0)
+        self.login("ocean@propertyflow.com", "client_b_2024", page=other)
+        expect(self.page.get_by_text("USD 1,776.50", exact=True)).to_be_visible()
+        for route, response in held:
+            with self.page.expect_response(lambda result: "property_id=prop-002" in result.url) as received:
+                route.fulfill(response=response)
+            received.value.finished()
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(self.page.get_by_text("USD 4,975.50", exact=True)).to_have_count(0)
+        self.page.locator("#revenue-property").select_option("prop-001")
+        expect(self.page.get_by_text("USD 0.00", exact=True)).to_be_visible()
+        self.assertEqual(self.page.locator("#revenue-property option").all_text_contents(),
+                         ["Lakeside Cottage", "Mountain Lodge Beta", "Urban Loft Modern"])
+
+    def test_other_tab_storage_clear_removes_displayed_revenue(self):
+        self.login()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        other = self.other_tab()
+        expect(other.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        other.evaluate("localStorage.clear()")
+        expect(self.page.locator("#email")).to_be_visible()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_have_count(0)
+
+    def test_other_tab_account_replacement_updates_without_reload(self):
+        self.login()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        other = self.other_tab()
+        expect(other.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        other.evaluate("""async () => {
+            const response = await fetch('http://localhost:8000/api/v1/auth/login', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({email: 'ocean@propertyflow.com', password: 'client_b_2024'})
+            });
+            if (!response.ok) throw new Error('Second account login failed');
+            const session = await response.json();
+            localStorage.setItem('base360-auth-token', JSON.stringify(session));
+        }""")
+        expect(self.page.get_by_text("USD 1,776.50", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_have_count(0)
+        self.page.locator("#revenue-property").select_option("prop-001")
+        expect(self.page.get_by_text("USD 0.00", exact=True)).to_be_visible()
 
 
 if __name__ == "__main__":

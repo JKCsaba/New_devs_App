@@ -1,34 +1,50 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
-import { transformWithEsbuild } from 'vite';
+import { build } from 'vite';
 
 // Compile the real clients, replacing only their external session dependencies.
 const storage = new Map();
+let storageWrites = 0;
 const localStorage = {
   getItem: (key) => storage.get(key) ?? null,
-  setItem: (key, value) => storage.set(key, value),
-  removeItem: (key) => storage.delete(key),
+  setItem: (key, value) => { storageWrites += 1; storage.set(key, value); },
+  removeItem: (key) => { storageWrites += 1; storage.delete(key); },
 };
-async function loadClient(path, dependencies = {}) {
-  const { code } = await transformWithEsbuild(await readFile(path, 'utf8'), path, {
-    format: 'cjs',
+async function loadClient(path, dependencies = {}, globals = {}) {
+  const built = await build({
+    configFile: false, publicDir: false, logLevel: 'silent',
     define: {
       'import.meta.env.DEV': 'false',
       'import.meta.env.VITE_API_URL': 'undefined',
       'import.meta.env.VITE_BACKEND_URL': 'undefined',
     },
+    build: { write: false, minify: false, lib: { entry: path, formats: ['cjs'] },
+      rollupOptions: { output: { inlineDynamicImports: true } } },
+    plugins: [{
+      name: 'test-session-provider',
+      enforce: 'pre',
+      resolveId(source) {
+        const key = Object.keys(dependencies).find((name) =>
+          source.replace(/\.ts$/, '').split('/').pop() === name.split('/').pop());
+        if (key) return '\0test:' + key;
+      },
+      load(id) {
+        if (!id.startsWith('\0test:')) return;
+        const key = id.slice('\0test:'.length);
+        return Object.keys(dependencies[key]).map((name) =>
+          `export const ${name} = globalThis.__dependencies[${JSON.stringify(key)}][${JSON.stringify(name)}];`).join('\n');
+      },
+    }],
   });
+  const { output } = Array.isArray(built) ? built[0] : built;
   const module = { exports: {} };
-  vm.runInNewContext(code, {
+  vm.runInNewContext(output.find((chunk) => chunk.isEntry).code, {
     module, exports: module.exports,
-    require: (name) => {
-      if (!(name in dependencies)) throw new Error('Unexpected dependency: ' + name);
-      return dependencies[name];
-    },
+    __dependencies: dependencies,
     console, URLSearchParams, URL, atob, btoa, setTimeout, clearTimeout, localStorage,
     fetch: (...args) => globalThis.fetch(...args),
+    ...globals,
   }, { filename: path });
   return module.exports;
 }
@@ -36,18 +52,19 @@ const sessionSource = { auth: {} };
 const { SecureAPI } = await loadClient('src/lib/secureApi.ts', {
   './supabase': { supabase: sessionSource },
   '../utils/sessionManager': { sessionManager: {} },
-  '../utils/apiErrorHandler': {},
+  '../utils/apiErrorHandler': { withRetry: null, handleApiError: null, classifyError: null },
 });
-const { localAuthClient } = await loadClient('src/lib/localAuthClient.ts');
+const browserWindow = new EventTarget();
+const { localAuthClient } = await loadClient('src/lib/localAuthClient.ts', {}, { window: browserWindow });
 const originalFetch = globalThis.fetch;
 afterEach(() => {
   SecureAPI.setAccessToken(null);
   globalThis.fetch = originalFetch;
 });
 
-function token(tenant) {
+function token(tenant, claims = {}) {
   return 'header.' + Buffer.from(JSON.stringify({ sub: tenant, email: tenant + '@example.com',
-    app_metadata: { tenant_id: tenant } })).toString('base64url') + '.signature';
+    app_metadata: { tenant_id: tenant }, ...claims })).toString('base64url') + '.signature';
 }
 function summary(total) {
   return { property_id: 'prop-001', total_revenue: total, currency: 'USD', reservations_count: 1 };
@@ -169,4 +186,115 @@ test('emergency session clear also discards requests already in flight', async (
   SecureAPI.emergencySecurityClear();
   release(jsonResponse(summary('2250.00')));
   await rejected;
+});
+
+test('successful same-account refresh retries with the new token and caches normally', async () => {
+  for (const emitsEvent of [false, true]) {
+    SecureAPI.emergencySecurityClear();
+    const old = token('tenant-a', { exp: 1 });
+    const renewed = token('tenant-a', { exp: 2 });
+    SecureAPI.setAccessToken(old);
+    let active = old;
+    sessionSource.auth.getSession = async () => ({ data: { session: { access_token: active } } });
+    sessionSource.auth.refreshSession = async () => {
+      active = renewed;
+      // Real providers may notify subscribers before the refresh promise resolves.
+      if (emitsEvent) SecureAPI.setAccessToken(renewed);
+      return { data: { session: { access_token: renewed } } };
+    };
+    let calls = 0;
+    globalThis.fetch = async (_url, options) => {
+      calls += 1;
+      assert.equal(options.headers.Authorization, 'Bearer ' + (calls === 1 ? old : renewed));
+      return calls === 1 ? jsonResponse({ detail: 'Expired' }, 401) : jsonResponse(summary('2250.00'));
+    };
+    const results = await Promise.all([SecureAPI.getDashboardSummary('prop-001'), SecureAPI.getDashboardSummary('prop-001')]);
+    assert.equal(results[0].total_revenue, '2250.00');
+    assert.equal(results[1].total_revenue, '2250.00');
+    assert.equal((await SecureAPI.getDashboardSummary('prop-001')).total_revenue, '2250.00');
+    assert.equal(calls, 2);
+  }
+});
+
+test('logout or account changes during refresh cancel the old request, including A → B → A', async () => {
+  for (const transitions of [[null], [token('tenant-b')], [token('tenant-b'), token('tenant-a')]]) {
+    SecureAPI.setAccessToken(token('tenant-a'));
+    let release;
+    sessionSource.auth.getSession = async () => ({ data: { session: { access_token: token('tenant-a') } } });
+    sessionSource.auth.refreshSession = () => new Promise((resolve) => { release = resolve; });
+    let calls = 0;
+    globalThis.fetch = async () => { calls += 1; return jsonResponse({ detail: 'Expired' }, 401); };
+    const old = SecureAPI.getDashboardSummary('prop-001');
+    const rejected = assert.rejects(old, /Session changed/);
+    await until(() => release);
+    transitions.forEach((value) => SecureAPI.setAccessToken(value));
+    release({ data: { session: { access_token: token('tenant-a', { exp: 2 }) } } });
+    await rejected;
+    assert.equal(calls, 1);
+  }
+});
+
+test('changed user, tenant, authorization or login session still invalidates requests', async () => {
+  for (const claims of [{ sub: 'other-user' }, { session_id: 'new-login' }, { role: 'new-role' },
+    { app_metadata: { tenant_id: 'tenant-b' } }]) {
+    SecureAPI.setAccessToken(token('tenant-a'));
+    let release;
+    globalThis.fetch = () => new Promise((resolve) => { release = resolve; });
+    const old = SecureAPI.getDashboardSummary('prop-001');
+    const rejected = assert.rejects(old, /Session changed/);
+    await until(() => release);
+    SecureAPI.setAccessToken(token('tenant-a', claims));
+    release(jsonResponse(summary('2250.00')));
+    await rejected;
+  }
+});
+
+function storedSession(tenant) {
+  return { access_token: token(tenant), token_type: 'bearer',
+    user: { id: tenant, email: tenant + '@example.com', tenant_id: tenant } };
+}
+function storageEvent(key, storageArea = localStorage) {
+  browserWindow.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea }));
+}
+
+test('storage changes use the latest shared session and notify without writing back', async () => {
+  await localAuthClient.setSession(storedSession('tenant-a'));
+  const events = [];
+  const { data } = localAuthClient.onAuthStateChange((event, session) => events.push({ event, session }));
+  try {
+    const writes = storageWrites;
+    storage.set('base360-auth-token', JSON.stringify(storedSession('tenant-b')));
+    storageEvent('base360-auth-token');
+    assert.equal(events.at(-1).session.user.id, 'tenant-b');
+    // A queued clear event must read the newer login, not resurrect older state.
+    storageEvent(null);
+    assert.equal(events.at(-1).session.user.id, 'tenant-b');
+    storage.delete('base360-auth-token');
+    storageEvent('base360-auth-token');
+    assert.equal(events.at(-1).event, 'SIGNED_OUT');
+    assert.equal(events.at(-1).session, null);
+    assert.equal(storageWrites, writes);
+  } finally { data.subscription.unsubscribe(); }
+});
+
+test('storage clear and malformed sessions fail closed without write-back', async () => {
+  for (const value of [null, '{', '{}', JSON.stringify({ access_token: 'x', user: null })]) {
+    await localAuthClient.setSession(storedSession('tenant-a'));
+    if (value === null) storage.clear();
+    else storage.set('base360-auth-token', value);
+    const writes = storageWrites;
+    storageEvent(value === null ? null : 'base360-auth-token');
+    assert.equal((await localAuthClient.getSession()).data.session, null);
+    assert.equal(storageWrites, writes);
+  }
+});
+
+test('unrelated storage and sessionStorage events leave the local session alone', async () => {
+  await localAuthClient.setSession(storedSession('tenant-a'));
+  storage.delete('base360-auth-token');
+  storageEvent('unrelated-key');
+  storageEvent('base360-auth-token', {});
+  storageEvent(null, {});
+  globalThis.fetch = async () => jsonResponse({});
+  assert.equal((await localAuthClient.getSession()).data.session.user.id, 'tenant-a');
 });

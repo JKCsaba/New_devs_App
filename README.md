@@ -21,6 +21,7 @@ Use the two client accounts from [ASSIGNMENT.md](ASSIGNMENT.md).
 | Tenant authorization can fall back to another client | Unknown identities defaulted to tenant-a; fallback login did not verify passwords; fallback JWT parsing skipped signatures; cached authentication outlived token expiry | Use verified server-controlled tenant claims, reject missing tenants, verify passwords/signatures and check cached-token expiry |
 | Wrong property names and stale dashboard data | Selector listed all clients' properties; old async responses could overwrite a later selection or refill a cleared cache | Fetch tenant-scoped properties, reset dashboard state per identity, ignore obsolete responses and invalidate requests across session changes |
 | Login errors and rapid logout/login resets | Local auth responses did not match their callers; local mode dereferenced missing Supabase configuration; logout scheduled a later redirect | Preserve the existing response fields while adding the expected `data` shape, support local session keys, and navigate immediately on logout |
+| Other tabs retain a previous account, or a successful token refresh aborts its request | In-memory sessions ignored shared-storage changes; request cancellation treated every token rotation as an account change | Synchronize existing auth subscribers through storage events; allow same-context token renewal while preserving logout/account/authorization-change cancellation |
 
 The fake 12% revenue trend was also removed: it was not calculated from reservations.
 
@@ -66,7 +67,7 @@ npm test
 npm run build
 ```
 
-These seven tests load the real TypeScript clients with Vite's compiler and stub only external session dependencies/network responses. They cover A → B → A response/cache races, retries across account changes, normal caching/deduplication, login response shape, stale validation and emergency session clearing.
+These **13 tests** bundle the real TypeScript clients and session validator with Vite and stub external auth providers/network responses. They cover A → B → A response/cache races, normal caching/deduplication, login response shape, stale validation, emergency clearing, same-account refresh with and without provider notifications, account/logout changes during refresh, and shared-storage changes/clearing/corruption without event write-back.
 
 Browser checks against the running stack, with Playwright/Chromium installed:
 
@@ -77,7 +78,7 @@ python -m playwright install --with-deps chromium
 python tests/dashboard_browser.py -v
 ```
 
-Expected: **4 tests pass**, covering both accounts, property names/totals, reporting month, refresh, logout/login and late property responses. `CHROMIUM_PATH` optionally selects an existing Chromium executable.
+Expected: **7 tests pass**, covering both accounts, property names/totals, reporting month, refresh, logout/login and late property responses. Two-tab checks also cover logout/login with an old response still pending, storage clearing and direct account replacement without reloading the first tab. `CHROMIUM_PATH` optionally selects an existing Chromium executable.
 
 Also verified manually by stopping and restarting only the challenge's Redis and PostgreSQL services: Redis outage returns the correct total; an uncached PostgreSQL outage returns 503; reports recover after restart.
 

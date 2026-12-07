@@ -37,6 +37,15 @@ class LocalAuthClient {
 
   constructor() {
     this.loadSession();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', (event) => {
+        if (event.storageArea !== localStorage || (event.key !== this.storageKey && event.key !== null)) return;
+        // Read the latest value: an older queued event may describe a superseded login.
+        this.loadSession();
+        // Notify without writing back to storage and creating another tab event.
+        this.notifySubscribers(this.session ? 'SIGNED_IN' : 'SIGNED_OUT', this.session);
+      });
+    }
   }
 
   private getApiUrl(): string {
@@ -66,14 +75,19 @@ class LocalAuthClient {
   }
 
   private loadSession() {
+    this.session = null;
     try {
       const stored = localStorage.getItem(this.storageKey);
       if (stored) {
-        this.session = JSON.parse(stored);
+        const session = JSON.parse(stored);
+        if (typeof session?.access_token === 'string' && session.access_token.length > 0
+          && typeof session?.user?.id === 'string' && session.user.id.length > 0
+          && typeof session?.user?.email === 'string' && session.user.email.length > 0) {
+          this.session = session;
+        }
       }
     } catch (error) {
       console.warn('[LocalAuth] Failed to load session from storage:', error);
-      localStorage.removeItem(this.storageKey);
     }
   }
 

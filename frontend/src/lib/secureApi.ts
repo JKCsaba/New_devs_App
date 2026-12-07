@@ -151,7 +151,12 @@ export class SecureAPIClient {
   public setAccessToken(token: string | null) {
     // Clear cached tenant ID when token changes to prevent cross-tenant contamination
     if (this.cachedToken !== token) {
-      this.authGeneration += 1;
+      const previousIdentity = this.getSessionIdentity(this.cachedToken);
+      // Renewal may change exp/iat/signature without changing the account.
+      // Unidentifiable tokens, logout and authorization changes invalidate requests.
+      if (!previousIdentity || previousIdentity !== this.getSessionIdentity(token)) {
+        this.authGeneration += 1;
+      }
       const previousTenant = this.cachedTenantId;
       this.cachedTenantId = null;
       // Clear cache when switching tenants
@@ -166,6 +171,23 @@ export class SecureAPIClient {
       }
     }
     this.cachedToken = token || null;
+  }
+
+  private getSessionIdentity(token: string | null): string | null {
+    if (!token) return null;
+    try {
+      const parts = token.split('.');
+      if (parts.length !== 3) return null;
+      const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+      const userId = payload.sub || payload.id;
+      const tenantId = payload.app_metadata?.tenant_id || payload.tenant_id;
+      if (typeof userId !== 'string' || !userId || typeof tenantId !== 'string' || !tenantId) return null;
+      // Claims partition browser state only; the server verifies authorization.
+      return JSON.stringify([userId, tenantId, payload.email, payload.session_id,
+        payload.role, payload.app_metadata]);
+    } catch {
+      return null;
+    }
   }
 
   /**
