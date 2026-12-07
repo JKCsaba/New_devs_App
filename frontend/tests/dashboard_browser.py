@@ -100,7 +100,10 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.locator("#revenue-property").select_option("prop-003")
         expect(self.page.get_by_text("USD 6,100.50", exact=True)).to_be_visible()
         for route, response in held:
-            route.fulfill(response=response)
+            with self.page.expect_response(lambda result: "property_id=prop-002" in result.url) as received:
+                route.fulfill(response=response)
+            received.value.finished()
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         expect(self.page.get_by_text("USD 4,975.50", exact=True)).to_have_count(0)
         expect(self.page.get_by_text("USD 6,100.50", exact=True)).to_be_visible()
 

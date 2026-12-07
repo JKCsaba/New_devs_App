@@ -20,7 +20,17 @@ BASE_URL = os.getenv("TEST_API_URL", "http://localhost:8000") + "/api/v1"
 class DashboardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.db = psycopg2.connect(os.environ["DATABASE_URL"])
+        # Compose starts processes before they are ready to accept requests.
+        for attempt in range(30):
+            try:
+                ready = requests.get(BASE_URL.removesuffix("/api/v1") + "/openapi.json", timeout=1)
+                ready.raise_for_status()
+                cls.db = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=2)
+                break
+            except (requests.RequestException, psycopg2.OperationalError):
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("The challenge API/database did not become ready")
         cls.prefix = "test-revenue-" + uuid4().hex[:8]
         cls.tokens = {}
         for tenant, email, password in [
