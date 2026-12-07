@@ -201,6 +201,11 @@ class DashboardTests(unittest.TestCase):
     def test_missing_trusted_tenant_fails_closed(self):
         self.assertEqual(self.token_summary(self.signed_token(app_metadata={}, user_metadata={"tenant_id": "tenant-a"})).status_code, 403)
 
+    def test_city_access_uses_authenticated_tenant_for_unlisted_email(self):
+        response = requests.get(BASE_URL + "/fast/city-access", headers={"Authorization": "Bearer " + self.signed_token()}, timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotEqual(response.json().get("error"), "tenant_resolution_failed")
+
     def test_forged_legacy_admin_token_rejected(self):
         token = jwt.encode({"id": "attacker", "email": "candidate@propertyflow.com", "aud": "authenticated",
                             "exp": int(time.time()) + 60}, "wrong-secret", algorithm="HS256")

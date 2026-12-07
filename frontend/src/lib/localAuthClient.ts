@@ -19,6 +19,7 @@ interface AuthSession {
 }
 
 interface AuthResponse {
+  data: { user: AuthUser | null; session: AuthSession | null };
   user: AuthUser | null;
   session: AuthSession | null;
   error: Error | null;
@@ -105,6 +106,7 @@ class LocalAuthClient {
       this.saveSession(session);
 
       return {
+        data: { user: data.user, session },
         user: data.user,
         session: session,
         error: null,
@@ -112,6 +114,7 @@ class LocalAuthClient {
     } catch (error: any) {
       console.error('[LocalAuth] Sign in failed:', error);
       return {
+        data: { user: null, session: null },
         user: null,
         session: null,
         error: error,
@@ -146,35 +149,42 @@ class LocalAuthClient {
 
   async getSession(): Promise<{ data: { session: AuthSession | null } }> {
     // Check if current session is still valid
-    if (this.session?.access_token) {
+    const checkedSession = this.session;
+    if (checkedSession?.access_token) {
       try {
         // Verify token is still valid by calling a protected endpoint
         const response = await fetch(`${this.getApiUrl()}/api/v1/auth/me`, {
           headers: {
-            'Authorization': `Bearer ${this.session.access_token}`,
+            'Authorization': `Bearer ${checkedSession.access_token}`,
           },
         });
 
+        // An older validation must not clear a newly signed-in account.
+        if (this.session !== checkedSession) {
+          return { data: { session: this.session } };
+        }
         if (response.ok) {
           return { data: { session: this.session } };
-        } else {
+        } else if (response.status === 401 || response.status === 403) {
           // Session invalid, clear it
           this.saveSession(null);
         }
       } catch (error) {
         console.warn('[LocalAuth] Session validation failed:', error);
-        this.saveSession(null);
+        // A temporary network error does not invalidate the local identity.
+        return { data: { session: this.session } };
       }
+      return { data: { session: this.session } };
     }
 
     return { data: { session: null } };
   }
 
-  async getUser(token?: string): Promise<{ user: AuthUser | null }> {
+  async getUser(token?: string): Promise<{ data: { user: AuthUser | null }; user: AuthUser | null }> {
     const tokenToUse = token || this.session?.access_token;
 
     if (!tokenToUse) {
-      return { user: null };
+      return { data: { user: null }, user: null };
     }
 
     try {
@@ -186,13 +196,13 @@ class LocalAuthClient {
 
       if (response.ok) {
         const userData = await response.json();
-        return { user: userData };
+        return { data: { user: userData }, user: userData };
       } else {
-        return { user: null };
+        return { data: { user: null }, user: null };
       }
     } catch (error) {
       console.error('[LocalAuth] Get user failed:', error);
-      return { user: null };
+      return { data: { user: null }, user: null };
     }
   }
 

@@ -46,7 +46,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const enhancedUser = session.user as EnhancedUser;
 
     // Extract tenant_id with priority: JWT claims > app_metadata > user_metadata
-    let tenant_id: string | null = null;
+    let tenant_id: string | null = enhancedUser.tenant_id || null;
     let source = 'none';
 
     // 1. First try JWT claims (added by custom_access_token_hook)
@@ -91,7 +91,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const enhancedUser = user as EnhancedUser;
 
     // Extract tenant_id from metadata only (no JWT claims available)
-    let tenant_id: string | null = null;
+    let tenant_id: string | null = enhancedUser.tenant_id || null;
     let source = 'none';
 
     // Try app_metadata first
@@ -296,12 +296,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       console.log('[AuthContext] Logout completed successfully');
 
-      // 6. Redirect to login page immediately
-      setTimeout(() => {
-        // Clear flag AFTER redirect starts
-        (window as any).__isLoggingOut = false;
-        window.location.href = '/login';
-      }, 100);
+      // Navigate now: a delayed logout redirect can interrupt the next login.
+      // The new page resets the logout flag when this module initializes.
+      window.location.replace('/login');
 
     } catch (error) {
       console.error('[AuthContext] Error during logout:', error);
@@ -320,11 +317,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setIsAuthenticated(false);
 
-      // Force redirect even on error
-      setTimeout(() => {
-        (window as any).__isLoggingOut = false;
-        window.location.href = '/login';
-      }, 100);
+      window.location.replace('/login');
     }
   };
 

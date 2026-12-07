@@ -111,7 +111,9 @@ export class SessionRecovery {
       console.log('[SessionRecovery] No session from getSession, checking localStorage directly...');
       
       const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const storageKey = `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`;
+      const storageKey = supabaseUrl
+        ? `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`
+        : 'base360-auth-token';
       const storedData = localStorage.getItem(storageKey);
       
       if (storedData) {
@@ -171,7 +173,9 @@ export class SessionRecovery {
   clearStoredSession(): void {
     try {
       const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const storageKey = `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`;
+      const storageKey = supabaseUrl
+        ? `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`
+        : 'base360-auth-token';
       localStorage.removeItem(storageKey);
       console.log('[SessionRecovery] Stored session cleared');
     } catch (error) {

@@ -212,7 +212,9 @@ class AuthOptimizer {
         if (!this.cachedSession && typeof window !== 'undefined') {
           // Check if Supabase has a session in storage that needs to be loaded
           const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-          const storageKey = `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`;
+          const storageKey = supabaseUrl
+            ? `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`
+            : 'base360-auth-token';
           const hasStoredSession = localStorage.getItem(storageKey);
           
           if (hasStoredSession) {

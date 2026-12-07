@@ -50,6 +50,7 @@ export class SecureAPIClient {
   private securityViolations: string[] = [];
   private cachedToken: string | null = null;
   private cachedTenantId: string | null = null;
+  private authGeneration = 0;
 
   // Request deduplication
   private pendingRequests = new Map<string, Promise<any>>();
@@ -114,6 +115,7 @@ export class SecureAPIClient {
    * Gets authentication headers for backend requests
    */
   private async getAuthHeaders(): Promise<HeadersInit> {
+    const generation = this.authGeneration;
     // Try cached token first for performance
     let token = this.cachedToken;
 
@@ -123,6 +125,7 @@ export class SecureAPIClient {
       // First, wait briefly for a session to appear to avoid racing login
       const waited = await this.waitForSession(5000);
       const session = waited || await sessionManager.ensureValidSession();
+      this.assertCurrentSession(generation);
 
       if (!session || !session.access_token) {
         throw new TenantIsolationError('No valid authentication token available');
@@ -148,6 +151,7 @@ export class SecureAPIClient {
   public setAccessToken(token: string | null) {
     // Clear cached tenant ID when token changes to prevent cross-tenant contamination
     if (this.cachedToken !== token) {
+      this.authGeneration += 1;
       const previousTenant = this.cachedTenantId;
       this.cachedTenantId = null;
       // Clear cache when switching tenants
@@ -186,7 +190,7 @@ export class SecureAPIClient {
         // Check if it's a valid JWT
         else if (token.includes('.') && token.split('.').length === 3) {
           const payload = JSON.parse(atob(token.split('.')[1]));
-          extractedTenantId = payload.user_metadata?.tenant_id || payload.tenant_id;
+          extractedTenantId = payload.app_metadata?.tenant_id || payload.tenant_id;
         }
 
         if (extractedTenantId) {
@@ -243,9 +247,9 @@ export class SecureAPIClient {
    * Validate tenant ID format for security
    */
   private isValidTenantId(tenantId: string): boolean {
-    // Check for UUID format (basic validation)
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    return typeof tenantId === 'string' && tenantId.length > 0 && uuidRegex.test(tenantId);
+    // Tenant IDs are TEXT in this schema (including tenant-a and tenant-b).
+    // This partitions browser cache entries; authorization stays on the server.
+    return typeof tenantId === 'string' && tenantId.length > 0;
   }
 
   /**
@@ -343,6 +347,7 @@ export class SecureAPIClient {
   /**
    */
   public emergencySecurityClear(): void {
+    this.authGeneration += 1;
     console.warn('[SecureAPI EMERGENCY] Security clear - all cache and session data cleared');
     this.cachedToken = null;
     this.cachedTenantId = null;
@@ -541,6 +546,7 @@ export class SecureAPIClient {
     endpoint: string,
     options: RequestInit = {}
   ): Promise<T> {
+    const generation = this.authGeneration;
     const method = options.method || 'GET';
     const isGetRequest = method === 'GET';
 
@@ -550,15 +556,17 @@ export class SecureAPIClient {
 
     // Create a tenant-isolated unique key for this request
     const tenantId = await this.getTenantId();
+    this.assertCurrentSession(generation);
 
     if (!tenantId) {
       console.warn(`[API SECURITY] No valid tenant ID - bypassing cache for ${endpoint}`);
-      return this.executeRequest<T>(endpoint, options, null, false);
+      return this.executeRequest<T>(endpoint, options, null, false, generation);
     }
 
     // Generate cache key that includes query parameters to prevent cache collisions
     // between different filters (e.g., different cleaning tabs)
     const requestKey = await this.generateCacheKey(method, endpoint, tenantId);
+    this.assertCurrentSession(generation);
 
     // For GET requests, check cache first (only with valid tenant)
     if (isGetRequest) {
@@ -589,8 +597,10 @@ export class SecureAPIClient {
 
           // Empty overdue results are valid and should be returned from deduplication
           console.log(`[API DEDUP SUCCESS] ${endpoint} - returned cached result`);
+          this.assertCurrentSession(generation);
           return result;
         } catch (error) {
+          this.assertCurrentSession(generation);
           console.warn('[SecureAPI] Pending request failed or timed out, making fresh request:', error);
           this.pendingRequests.delete(requestKey);
           // Continue to make fresh request
@@ -599,7 +609,7 @@ export class SecureAPIClient {
     }
 
     // Create the request promise
-    const requestPromise = this.executeRequest<T>(endpoint, options, requestKey, isGetRequest);
+    const requestPromise = this.executeRequest<T>(endpoint, options, requestKey, isGetRequest, generation);
 
     // Store pending request for deduplication (only with valid cache key)
     if (isGetRequest && requestKey) {
@@ -612,11 +622,18 @@ export class SecureAPIClient {
   /**
    * Executes the actual request with retry logic
    */
+  private assertCurrentSession(generation: number) {
+    if (generation !== this.authGeneration) {
+      throw new TenantIsolationError('Session changed while loading data; please try again');
+    }
+  }
+
   private async executeRequest<T>(
     endpoint: string,
     options: RequestInit,
     requestKey: string | null,
-    isGetRequest: boolean
+    isGetRequest: boolean,
+    generation: number
   ): Promise<T> {
     const MAX_RETRIES = 3; // Increased for better resilience
     const RETRY_DELAY_BASE = 1000; // Reasonable delay for retries
@@ -624,7 +641,9 @@ export class SecureAPIClient {
 
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
       try {
+        this.assertCurrentSession(generation);
         const headers = await this.getAuthHeaders();
+        this.assertCurrentSession(generation);
         const url = `${this.backendUrl}${endpoint}`;
 
 
@@ -642,6 +661,7 @@ export class SecureAPIClient {
             ...options.headers
           }
         });
+        this.assertCurrentSession(generation);
 
         if (!response.ok) {
           let bodyText = '';
@@ -677,15 +697,14 @@ export class SecureAPIClient {
             // Import sessionValidator dynamically to avoid circular dependency
             const { sessionValidator } = await import('../utils/sessionValidator');
 
-            // Clear cached token
-            this.cachedToken = null;
-
             // Try to validate/refresh the session
             const refreshedSession = await sessionValidator.validateSession();
+            this.assertCurrentSession(generation);
 
             if (refreshedSession?.access_token) {
               console.log('[SecureAPI] Session refreshed, will retry with new token');
-              this.cachedToken = refreshedSession.access_token;
+              this.setAccessToken(refreshedSession.access_token);
+              this.assertCurrentSession(generation);
 
               // Only retry if we haven't exceeded max attempts
               if (attempt < MAX_RETRIES) {
@@ -723,6 +742,7 @@ export class SecureAPIClient {
           data = text || null;
         }
 
+        this.assertCurrentSession(generation);
         // Cache successful GET requests (with validation for cleaning endpoints)
         if (isGetRequest && data !== null && requestKey) {
           // Apply caching validation for cleaning endpoints to prevent race conditions
@@ -746,6 +766,7 @@ export class SecureAPIClient {
 
         return data;
       } catch (error) {
+        this.assertCurrentSession(generation);
         lastError = error as Error;
 
         if (isGetRequest && requestKey) {
@@ -1450,22 +1471,22 @@ export class SecureAPIClient {
 
   // ============= DASHBOARD API =============
   /**
-   * Get dashboard summary with optional simulation header
+   * Get revenue for a property and optional reporting month
    */
-  async getDashboardSummary(propertyId: string, options?: { simulatedTenant?: string, timestamp?: number }) {
+  async getDashboardSummary(propertyId: string, options?: { month?: number; year?: number }) {
     const queryParams = new URLSearchParams({ property_id: propertyId });
-    if (options?.timestamp) {
-      queryParams.append('_t', options.timestamp.toString());
+    if (options?.month !== undefined && options?.year !== undefined) {
+      queryParams.set('month', String(options.month));
+      queryParams.set('year', String(options.year));
     }
+    return this.request<{
+      property_id: string; total_revenue: string; currency: string; reservations_count: number;
+      month: number | null; year: number | null;
+    }>(`/api/v1/dashboard/summary?${queryParams}`);
+  }
 
-    const requestOptions: RequestInit = {};
-    if (options?.simulatedTenant) {
-      requestOptions.headers = {
-        'X-Simulated-Tenant': options.simulatedTenant
-      };
-    }
-
-    return this.request<any>(`/api/v1/dashboard/summary?${queryParams}`, requestOptions);
+  async getDashboardProperties() {
+    return this.request<{ id: string; name: string; timezone: string }[]>('/api/v1/dashboard/properties');
   }
 
   async uploadCompanyLogo(logo_url: string) {
