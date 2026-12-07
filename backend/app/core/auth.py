@@ -83,7 +83,8 @@ async def authenticate_request(
     # Check cache first
     if token_hash in auth_cache:
         cached_data = auth_cache[token_hash]
-        if datetime.now().timestamp() - cached_data["timestamp"] < CACHE_DURATION:
+        now = datetime.now().timestamp()
+        if now - cached_data["timestamp"] < CACHE_DURATION and cached_data.get("expires_at", 0) > now:
             cached_user = cached_data["user"]
             # If not, force a refresh to get proper tenant isolation
             if not cached_user.tenant_id:
@@ -104,6 +105,7 @@ async def authenticate_request(
         logger.debug(f"AUTH: Verifying token with Supabase - Token: {token[:20]}...")
 
         # Verify token - handle both Supabase tokens and custom JWT tokens
+        payload = None
         try:
             # First try to decode as a custom JWT token.
             try:
@@ -111,7 +113,8 @@ async def authenticate_request(
                     token, 
                     settings.secret_key, 
                     algorithms=["HS256"],
-                    audience="authenticated"  # Accept tokens with aud: "authenticated"
+                    audience="authenticated",
+                    options={"require_exp": True},
                 )
                 logger.info(f"AUTH: Successfully decoded custom JWT token for {payload.get('email')}")
                 
@@ -123,6 +126,7 @@ async def authenticate_request(
                         self.app_metadata = payload.get('app_metadata', {})
                         self.user_metadata = payload.get('user_metadata', {})
                         self.raw_app_metadata = payload.get('app_metadata', {})
+                        self.tenant_id = payload.get('tenant_id')
                         
                 user = MockUser(payload)
                 
@@ -143,7 +147,7 @@ async def authenticate_request(
             f"AUTH: Supabase response - User ID: {user.id if user else None}, Email: {user.email if user else None}"
         )
 
-        if not user:
+        if not user or not user.id or not user.email:
             logger.warning("AUTH: No user found for provided token")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -253,7 +257,13 @@ async def authenticate_request(
         logger.info(f"User: {user.email} (ID: {user.id})")
 
         # Use TenantResolver for comprehensive tenant resolution
-        tenant_id = await TenantResolver.resolve_tenant_id(token=token, user_id=user.id, user_email=user.email)
+        # Use verified, server-controlled claims. user_metadata is editable by users.
+        tenant_id = TenantResolver.resolve_tenant_from_user({
+            "tenant_id": getattr(user, "tenant_id", None),
+            "app_metadata": getattr(user, "app_metadata", {}) or {},
+        })
+        if not tenant_id:
+            raise HTTPException(status_code=403, detail="No tenant assigned")
 
         # If we found a tenant_id and it's not in the user's metadata, update it for next time
         current_tenant_in_metadata = None
@@ -281,6 +291,7 @@ async def authenticate_request(
         auth_cache[token_hash] = {
             "user": auth_user,
             "timestamp": datetime.now().timestamp(),
+            "expires_at": (payload or jwt.get_unverified_claims(token)).get("exp", 0),
         }
 
         # Clean up old cache entries (keep cache size manageable)

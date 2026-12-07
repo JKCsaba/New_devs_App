@@ -20,3 +20,9 @@ __pycache__/
 
 # Build output
 frontend/dist
+
+# Local development artifacts
+.venv/
+dist/
+.env.*
+*.log
