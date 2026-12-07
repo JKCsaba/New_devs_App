@@ -191,8 +191,10 @@ test('emergency session clear also discards requests already in flight', async (
 test('successful same-account refresh retries with the new token and caches normally', async () => {
   for (const emitsEvent of [false, true]) {
     SecureAPI.emergencySecurityClear();
-    const old = token('tenant-a', { exp: 1 });
-    const renewed = token('tenant-a', { exp: 2 });
+    const old = token('tenant-a', { exp: 1,
+      app_metadata: { tenant_id: 'tenant-a', role: 'member', permissions: { revenue: true, properties: true } } });
+    const renewed = token('tenant-a', { exp: 2,
+      app_metadata: { permissions: { properties: true, revenue: true }, role: 'member', tenant_id: 'tenant-a' } });
     SecureAPI.setAccessToken(old);
     let active = old;
     sessionSource.auth.getSession = async () => ({ data: { session: { access_token: active } } });
@@ -297,4 +299,89 @@ test('unrelated storage and sessionStorage events leave the local session alone'
   storageEvent(null, {});
   globalThis.fetch = async () => jsonResponse({});
   assert.equal((await localAuthClient.getSession()).data.session.user.id, 'tenant-a');
+});
+
+test('observed logout cannot run delayed cleanup against a newer shared login', async () => {
+  const shared = new Map();
+  const sharedStorage = {
+    get length() { return shared.size; },
+    key: (index) => [...shared.keys()][index] ?? null,
+    getItem: (key) => shared.get(key) ?? null,
+    setItem: (key, value) => shared.set(key, value),
+    removeItem: (key) => shared.delete(key),
+  };
+  let listener;
+  let release;
+  let signOuts = 0;
+  const { sessionManager } = await loadClient('src/utils/sessionManager.ts', {
+    '../lib/supabase': { supabase: { auth: {
+      onAuthStateChange: (callback) => { listener = callback; return {}; },
+      signOut: async () => { signOuts += 1; shared.delete('base360-auth-token'); },
+    } } },
+    './StorageManager': { storageManager: { setContext() {}, clearContext() {}, set() {} },
+      STORAGE_KEYS: { SESSION_METADATA: 'session_metadata' } },
+    './StorageHealthChecker': { storageHealthChecker: {
+      performHealthCheck: () => new Promise((resolve) => { release = resolve; }),
+    } },
+  }, { localStorage: sharedStorage, sessionStorage: { clear() {} }, setInterval: () => 0 });
+  await listener('SIGNED_IN', storedSession('tenant-a'));
+  shared.delete('base360-auth-token');
+  let done = false;
+  const cleanup = listener('SIGNED_OUT', null).then(() => { done = true; });
+  await until(() => release || done);
+  shared.set('base360-auth-token', 'new-ocean-session');
+  await listener('SIGNED_IN', storedSession('tenant-b'));
+  if (release) release({});
+  await cleanup;
+  assert.equal(signOuts, 0);
+  assert.equal(shared.get('base360-auth-token'), 'new-ocean-session');
+  assert.equal(sessionManager.getCurrentContext().user_id, 'tenant-b');
+});
+
+test('a pending provider logout cannot clear a newer login from another tab', async () => {
+  await localAuthClient.setSession(storedSession('tenant-a'));
+  let release;
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith('/logout')) {
+      assert.equal(options.headers.Authorization, 'Bearer ' + token('tenant-a'));
+      return new Promise((resolve) => { release = resolve; });
+    }
+    return jsonResponse({});
+  };
+  const logout = localAuthClient.signOut();
+  await until(() => release);
+  storage.set('base360-auth-token', JSON.stringify(storedSession('tenant-b')));
+  storageEvent('base360-auth-token');
+  release(jsonResponse({}));
+  assert.equal((await logout).error, null);
+  assert.equal((await localAuthClient.getSession()).data.session.user.id, 'tenant-b');
+  assert.equal(JSON.parse(storage.get('base360-auth-token')).user.id, 'tenant-b');
+});
+
+test('startup migration preserves the local auth entry without clearing or rewriting it', async () => {
+  for (const version of [null, '1.0.0', '1.1.0', 'unknown']) {
+    const shared = new Map([['base360-auth-token', JSON.stringify(storedSession('tenant-b'))], ['cache_old', 'stale']]);
+    if (version) shared.set('app_storage_version', version);
+    const original = shared.get('base360-auth-token');
+    let authWrites = 0;
+    let clears = 0;
+    const sharedStorage = {
+      get length() { return shared.size; },
+      key: (index) => [...shared.keys()][index] ?? null,
+      getItem: (key) => shared.get(key) ?? null,
+      setItem: (key, value) => { if (key === 'base360-auth-token') authWrites += 1; shared.set(key, value); },
+      removeItem: (key) => { if (key === 'base360-auth-token') authWrites += 1; shared.delete(key); },
+      clear: () => { clears += 1; shared.clear(); },
+    };
+    await loadClient('src/utils/localStorageManager.ts', {
+      './StorageManager': { storageManager: {}, STORAGE_KEYS: {} },
+      './StorageHealthChecker': { storageHealthChecker: {} },
+      './StorageRecoverySystem': { storageRecoverySystem: {} },
+    }, { localStorage: sharedStorage });
+    assert.equal(shared.get('base360-auth-token'), original);
+    assert.equal(shared.get('app_storage_version'), '2.0.0');
+    assert.equal(shared.has('cache_old'), false);
+    assert.equal(clears, 0);
+    assert.equal(authWrites, 0);
+  }
 });

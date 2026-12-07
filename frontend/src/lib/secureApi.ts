@@ -184,7 +184,9 @@ export class SecureAPIClient {
       if (typeof userId !== 'string' || !userId || typeof tenantId !== 'string' || !tenantId) return null;
       // Claims partition browser state only; the server verifies authorization.
       return JSON.stringify([userId, tenantId, payload.email, payload.session_id,
-        payload.role, payload.app_metadata]);
+        payload.role, payload.app_metadata], (_key, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
     } catch {
       return null;
     }

@@ -239,7 +239,7 @@ class LocalStorageManager {
     
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && (key.includes('supabase') || key.includes('sb-'))) {
+      if (key && (key === 'base360-auth-token' || key.includes('supabase') || key.includes('sb-'))) {
         const value = localStorage.getItem(key);
         if (value) {
           preservedData[key] = value;
@@ -253,12 +253,13 @@ class LocalStorageManager {
       preservedData[STORAGE_VERSION_KEY] = versionValue;
     }
     
-    localStorage.clear();
-    
-    // Restore essential data
-    Object.entries(preservedData).forEach(([key, value]) => {
-      localStorage.setItem(key, value);
-    });
+    // Keep active auth entries untouched so migration cannot log out other tabs.
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && !Object.prototype.hasOwnProperty.call(preservedData, key)) {
+        localStorage.removeItem(key);
+      }
+    }
     
     console.log('Cleared localStorage except essential keys', {
       preservedKeys: Object.keys(preservedData)

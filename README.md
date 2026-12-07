@@ -25,6 +25,8 @@ Use the two client accounts from [ASSIGNMENT.md](ASSIGNMENT.md).
 
 The fake 12% revenue trend was also removed: it was not calculated from reservations.
 
+Cross-tab testing also exposed a startup migration that preserved Supabase keys but discarded the local auth key. Migration now removes nonessential entries individually while leaving active authentication untouched.
+
 ## Reporting rules
 
 - Revenue uses the reservation's **check-in month in the property's timezone**, matching the existing query's intended basis. It is not prorated across occupied nights.
@@ -67,7 +69,7 @@ npm test
 npm run build
 ```
 
-These **13 tests** bundle the real TypeScript clients and session validator with Vite and stub external auth providers/network responses. They cover A → B → A response/cache races, normal caching/deduplication, login response shape, stale validation, emergency clearing, same-account refresh with and without provider notifications, account/logout changes during refresh, and shared-storage changes/clearing/corruption without event write-back.
+These **16 tests** bundle the real TypeScript clients, session validator and session/storage managers with Vite, using controlled auth, network and storage dependencies. They cover A → B → A response/cache races, normal caching/deduplication, login response shape, stale validation, emergency clearing, same-account refresh with and without provider notifications, account/logout changes during refresh, and shared-storage changes/clearing/corruption without event write-back. Delayed logout checks ensure an observed logout or an older provider response cannot erase a newer login. Startup migration checks ensure the local auth entry is preserved without clearing or rewriting it.
 
 Browser checks against the running stack, with Playwright/Chromium installed:
 
@@ -78,7 +80,7 @@ python -m playwright install --with-deps chromium
 python tests/dashboard_browser.py -v
 ```
 
-Expected: **7 tests pass**, covering both accounts, property names/totals, reporting month, refresh, logout/login and late property responses. Two-tab checks also cover logout/login with an old response still pending, storage clearing and direct account replacement without reloading the first tab. `CHROMIUM_PATH` optionally selects an existing Chromium executable.
+Expected: **8 tests pass**, covering both accounts, property names/totals, reporting month, refresh, logout/login and late property responses. Two-tab checks also cover logout/login with an old response still pending, storage clearing, direct account replacement without reloading the first tab, and a delayed logout response arriving after the other tab's new login. `CHROMIUM_PATH` optionally selects an existing Chromium executable.
 
 Also verified manually by stopping and restarting only the challenge's Redis and PostgreSQL services: Redis outage returns the correct total; an uncached PostgreSQL outage returns 503; reports recover after restart.
 

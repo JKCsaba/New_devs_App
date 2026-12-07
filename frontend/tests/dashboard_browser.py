@@ -176,6 +176,25 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.locator("#revenue-property").select_option("prop-001")
         expect(self.page.get_by_text("USD 0.00", exact=True)).to_be_visible()
 
+    def test_pending_logout_response_preserves_the_other_tabs_new_login(self):
+        self.login()
+        expect(self.page.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        other = self.other_tab()
+        expect(other.get_by_text("USD 2,250.00", exact=True)).to_be_visible()
+        held = []
+        self.page.route("**/api/v1/auth/logout", lambda route: held.append(route))
+        self.page.get_by_role("button", name="User menu").click()
+        self.page.get_by_role("button", name="Sign out", exact=True).click()
+        expect(other.locator("#email")).to_be_visible()
+        self.assertTrue(held, "Logout request was not intercepted")
+        self.login("ocean@propertyflow.com", "client_b_2024", page=other)
+        expect(other.get_by_text("USD 1,776.50", exact=True)).to_be_visible()
+        with self.page.expect_navigation(wait_until="domcontentloaded"):
+            held[0].fulfill(status=200, json={"message": "Logged out successfully"})
+        expect(self.page.get_by_text("USD 1,776.50", exact=True)).to_be_visible()
+        expect(other.get_by_text("USD 1,776.50", exact=True)).to_be_visible()
+        self.assertEqual(other.evaluate("JSON.parse(localStorage.getItem('base360-auth-token')).user.tenant_id"), "tenant-b")
+
 
 if __name__ == "__main__":
     unittest.main()

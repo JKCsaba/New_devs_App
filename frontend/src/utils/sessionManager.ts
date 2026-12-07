@@ -682,9 +682,21 @@ class SessionManager {
           }
           break;
 
-        case 'SIGNED_OUT':
-          await this.clearSessionComplete();
+        case 'SIGNED_OUT': {
+          // The provider/shared storage already signed out. Observing that event
+          // must not start another async logout that could erase a newer login.
+          const previousContext = this.currentContext;
+          this.currentContext = null;
+          storageManager.clearContext();
+          this.invalidateCache();
+          this.isRefreshing = false;
+          this.refreshPromise = null;
+          await this.notifySessionChange({
+            type: 'logout', previous_context: previousContext || undefined,
+            cleanup_performed: false, timestamp: Date.now()
+          });
           break;
+        }
 
         case 'TOKEN_REFRESHED':
           if (session && this.currentContext) {

@@ -137,14 +137,15 @@ class LocalAuthClient {
   }
 
   async signOut(): Promise<{ error: Error | null }> {
+    const signingOutSession = this.session;
     try {
       // Call backend logout endpoint if needed
-      if (this.session?.access_token) {
+      if (signingOutSession?.access_token) {
         try {
           await fetch(`${this.getApiUrl()}/api/v1/auth/logout`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${this.session.access_token}`,
+              'Authorization': `Bearer ${signingOutSession.access_token}`,
             },
           });
         } catch (logoutError) {
@@ -152,7 +153,8 @@ class LocalAuthClient {
         }
       }
 
-      this.saveSession(null);
+      // Another tab may have signed in while the logout request was pending.
+      if (this.session === signingOutSession) this.saveSession(null);
 
       return { error: null };
     } catch (error: any) {
